@@ -1,6 +1,20 @@
 import { describe, expect, it } from 'vitest';
-import { createEmptyDocument } from './model';
-import { decideSync, hashDocument, unwrapEnvelope, wrapDocument } from './sync';
+import { createEmptyDocument, type DocumentModel } from './model';
+import { decideSync, guardUpload, hashDocument, unwrapEnvelope, wrapDocument } from './sync';
+
+function docWith(text: string): DocumentModel {
+  const doc = createEmptyDocument();
+  const root = doc.nodes[doc.rootId];
+  const childId = `child-${text}`;
+  return {
+    ...doc,
+    nodes: {
+      ...doc.nodes,
+      [doc.rootId]: { ...root, children: [childId] },
+      [childId]: { id: childId, text, note: '', collapsed: false, children: [] },
+    },
+  };
+}
 
 const t1 = '2026-11-26T00:00:00.000Z';
 const t2 = '2026-11-26T01:00:00.000Z';
@@ -46,6 +60,40 @@ describe('decideSync', () => {
   it('without a sync baseline, the newer timestamp wins', () => {
     expect(decideSync(t1, t2, null)).toBe('use-remote');
     expect(decideSync(t2, t1, null)).toBe('use-local');
+  });
+});
+
+describe('guardUpload', () => {
+  const mine = 'device-me';
+  const other = 'device-other';
+  it('proceeds when there is no remote or the remote is our own write', () => {
+    const local = docWith('a');
+    expect(guardUpload({ localDocument: local, localUpdatedAt: t2, localDirty: true, remote: null, lastSyncedAt: null, ownDeviceId: mine })).toBe('proceed');
+    expect(guardUpload({ localDocument: local, localUpdatedAt: t2, localDirty: true, remote: wrapDocument(docWith('b'), t3, mine), lastSyncedAt: null, ownDeviceId: mine })).toBe('proceed');
+  });
+  it('needs no upload when the content already matches the remote', () => {
+    const shared = docWith('same');
+    expect(guardUpload({ localDocument: shared, localUpdatedAt: t3, localDirty: true, remote: wrapDocument(shared, t2, other), lastSyncedAt: null, ownDeviceId: mine })).toBe('in-sync');
+  });
+  it('proceeds when the remote has not moved since the last sync', () => {
+    expect(guardUpload({ localDocument: docWith('a'), localUpdatedAt: t2, localDirty: true, remote: wrapDocument(docWith('b'), t1, other), lastSyncedAt: t1, ownDeviceId: mine })).toBe('proceed');
+  });
+  it('pulls the remote when local is clean and the remote moved', () => {
+    expect(guardUpload({ localDocument: docWith('a'), localUpdatedAt: t1, localDirty: false, remote: wrapDocument(docWith('b'), t3, other), lastSyncedAt: t1, ownDeviceId: mine })).toBe('pull-remote');
+  });
+  it('never lets an empty initial document overwrite a real remote (new device)', () => {
+    expect(guardUpload({ localDocument: createEmptyDocument(), localUpdatedAt: t3, localDirty: true, remote: wrapDocument(docWith('real'), t2, other), lastSyncedAt: null, ownDeviceId: mine })).toBe('pull-remote');
+  });
+  it('never lets a baseline-less stale device overwrite the remote, even with a fresher stamp', () => {
+    // Regression test for the 2026-12-02 incident: the phone re-stamped its old
+    // content with "now" after losing its sync baseline, so its updatedAt (t3)
+    // is newer than the remote (t2) — the remote must still win and the local
+    // side must be preserved as a conflict copy by the caller.
+    expect(guardUpload({ localDocument: docWith('stale'), localUpdatedAt: t3, localDirty: true, remote: wrapDocument(docWith('fresh'), t2, other), lastSyncedAt: null, ownDeviceId: mine })).toBe('conflict-remote-wins');
+  });
+  it('with a baseline, the newer side wins a two-sided change', () => {
+    expect(guardUpload({ localDocument: docWith('a'), localUpdatedAt: t2, localDirty: true, remote: wrapDocument(docWith('b'), t3, other), lastSyncedAt: t1, ownDeviceId: mine })).toBe('conflict-remote-wins');
+    expect(guardUpload({ localDocument: docWith('a'), localUpdatedAt: t3, localDirty: true, remote: wrapDocument(docWith('b'), t2, other), lastSyncedAt: t1, ownDeviceId: mine })).toBe('conflict-local-wins');
   });
 });
 

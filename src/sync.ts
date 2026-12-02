@@ -55,6 +55,49 @@ export function decideSync(
   return Date.parse(remoteUpdatedAt) > Date.parse(localUpdatedAt) ? 'use-remote' : 'use-local';
 }
 
+export type UploadGuardDecision =
+  | 'proceed'
+  | 'in-sync'
+  | 'pull-remote'
+  | 'conflict-local-wins'
+  | 'conflict-remote-wins';
+
+/**
+ * Last-line guard consulted immediately before any upload overwrites Drive.
+ * A bare updatedAt comparison is not enough: a device that lost its sync
+ * baseline (e.g. localStorage eviction on a phone) re-stamps old content
+ * with "now", which would beat a genuinely newer remote. Therefore:
+ * - a remote written by this same device never blocks an upload;
+ * - identical content needs no upload at all;
+ * - a remote that has not moved since lastSyncedAt never blocks an upload;
+ * - an empty/initial local document never overwrites a non-empty remote;
+ * - with no baseline, unseen remote changes from another device win and the
+ *   caller preserves the local side as a conflict copy (never silently drops);
+ * - with a baseline, when both sides moved, the newer updatedAt wins and the
+ *   caller preserves the losing side as a conflict copy.
+ */
+export function guardUpload(params: {
+  localDocument: DocumentModel;
+  localUpdatedAt: string;
+  localDirty: boolean;
+  remote: SyncEnvelope | null;
+  lastSyncedAt: string | null;
+  ownDeviceId: string;
+}): UploadGuardDecision {
+  const { localDocument, localUpdatedAt, localDirty, remote, lastSyncedAt, ownDeviceId } = params;
+  if (!remote) return 'proceed';
+  if (remote.deviceId === ownDeviceId) return 'proceed';
+  if (hashDocument(localDocument) === hashDocument(remote.document)) return 'in-sync';
+  const remoteMoved = !lastSyncedAt || remote.updatedAt !== lastSyncedAt;
+  if (!remoteMoved) return 'proceed';
+  if (isEmptyDocument(localDocument) && !isEmptyDocument(remote.document)) return 'pull-remote';
+  if (!lastSyncedAt) return localDirty ? 'conflict-remote-wins' : 'pull-remote';
+  if (!localDirty) return 'pull-remote';
+  return Date.parse(remote.updatedAt) > Date.parse(localUpdatedAt)
+    ? 'conflict-remote-wins'
+    : 'conflict-local-wins';
+}
+
 export function isEmptyDocument(document: DocumentModel): boolean {
   const root = document.nodes[document.rootId];
   return !root || root.children.length === 0;

@@ -10,9 +10,10 @@ import {
   revokeAccessToken,
   uploadFileText,
 } from './drive';
-import { decideSync, hashDocument, isEmptyDocument, unwrapEnvelope, wrapDocument, type SyncEnvelope } from './sync';
+import { decideSync, guardUpload, hashDocument, isEmptyDocument, unwrapEnvelope, wrapDocument, type SyncEnvelope } from './sync';
 
 type ConnState = 'disconnected' | 'connecting' | 'connected' | 'syncing' | 'error';
+type UploadOutcome = 'uploaded' | 'in-sync' | 'pulled-remote' | 'conflict-remote-wins';
 
 const LS_FOLDER = 'nestline.folderId';
 const LS_DEVICE = 'nestline.deviceId';
@@ -111,14 +112,6 @@ export default function DriveSync({ document, onRemoteDocument }: Props) {
     }
   }, [ensureToken]);
 
-  const uploadNow = useCallback(async (doc: DocumentModel, updatedAt: string) => {
-    const envelope = wrapDocument(doc, updatedAt, deviceId());
-    const meta = await withRetry((token) =>
-      uploadFileText(token, folderId, SYNC_FILE_NAME, JSON.stringify(envelope), fileIdRef.current ?? undefined));
-    fileIdRef.current = meta.id;
-    markSynced(doc, updatedAt);
-  }, [folderId, markSynced, withRetry]);
-
   const saveConflictCopy = useCallback(async (envelope: SyncEnvelope) => {
     await withRetry((token) => uploadFileText(token, folderId, conflictName(), JSON.stringify(envelope)));
   }, [folderId, withRetry]);
@@ -139,6 +132,47 @@ export default function DriveSync({ document, onRemoteDocument }: Props) {
     if (!remote) throw new Error('Drive 上の同期ファイルの形式が不正です');
     return remote;
   }, [folderId, withRetry]);
+
+  // Every upload funnels through here. Before overwriting Drive, the remote is
+  // re-read and guardUpload decides whether this local state may win; a stale
+  // local state (e.g. a phone whose sync baseline was evicted) is demoted to a
+  // conflict copy instead of clobbering a newer remote.
+  const uploadNow = useCallback(async (doc: DocumentModel, updatedAt: string): Promise<UploadOutcome> => {
+    const remote = await fetchRemote();
+    const guard = guardUpload({
+      localDocument: doc,
+      localUpdatedAt: updatedAt,
+      localDirty: dirtyRef.current,
+      remote,
+      lastSyncedAt: readLs(LS_LAST_SYNCED),
+      ownDeviceId: deviceId(),
+    });
+    if (guard === 'in-sync' && remote) {
+      writeLs(LS_LOCAL_UPDATED, remote.updatedAt);
+      markSynced(doc, remote.updatedAt);
+      return 'in-sync';
+    }
+    if (guard === 'pull-remote' && remote) {
+      applyRemote(remote);
+      return 'pulled-remote';
+    }
+    if (guard === 'conflict-remote-wins' && remote) {
+      await saveConflictCopy(wrapDocument(doc, updatedAt, deviceId()));
+      applyRemote(remote);
+      setMessage('Drive 側に新しい変更があったため、そちらを正とし、この端末の内容は競合コピーとして Drive に保存しました。');
+      return 'conflict-remote-wins';
+    }
+    if (guard === 'conflict-local-wins' && remote) {
+      await saveConflictCopy(remote);
+      setMessage('両側で変更があったため、この端末の変更を正とし、Drive 側の変更は競合コピーとして保存しました。');
+    }
+    const envelope = wrapDocument(doc, updatedAt, deviceId());
+    const meta = await withRetry((token) =>
+      uploadFileText(token, folderId, SYNC_FILE_NAME, JSON.stringify(envelope), fileIdRef.current ?? undefined));
+    fileIdRef.current = meta.id;
+    markSynced(doc, updatedAt);
+    return 'uploaded';
+  }, [applyRemote, fetchRemote, folderId, markSynced, saveConflictCopy, withRetry]);
 
   // Full reconciliation against Drive (used on connect and on manual sync).
   const syncNow = useCallback(async () => {
@@ -177,7 +211,7 @@ export default function DriveSync({ document, onRemoteDocument }: Props) {
           await saveConflictCopy(wrapDocument(localDoc, localStamp, deviceId()));
           applyRemote(remote);
         } else {
-          await saveConflictCopy(remote);
+          // uploadNow's guard saves the remote side as a conflict copy.
           await uploadNow(localDoc, localStamp);
         }
         setMessage('両側で変更があったため、新しい方を正とし、古い方を競合コピーとして Drive に保存しました。');
@@ -230,7 +264,10 @@ export default function DriveSync({ document, onRemoteDocument }: Props) {
     uploadTimerRef.current = window.setTimeout(() => {
       setConn('syncing');
       uploadNow(documentRef.current, stamp)
-        .then(() => { setConn('connected'); setMessage(null); })
+        .then((outcome) => {
+          setConn('connected');
+          if (outcome === 'uploaded' || outcome === 'in-sync') setMessage(null);
+        })
         .catch(handleFailure);
     }, 2000);
     return () => { if (uploadTimerRef.current) window.clearTimeout(uploadTimerRef.current); };
